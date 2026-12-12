@@ -11,8 +11,14 @@ function getOllamaBaseUrl() {
 
 export function getAiConfigStatus() {
   const provider = process.env.LLM_PROVIDER || "ollama";
-  const textModel = process.env.ATLAS_TEXT_MODEL || (provider === "openai_compatible" ? process.env.LLM_MODEL : "") || "";
-  const visionModel = process.env.ATLAS_VISION_MODEL || "";
+  const textModel =
+    (provider === "openai_compatible"
+      ? process.env.LLM_MODEL || process.env.ATLAS_TEXT_MODEL
+      : process.env.ATLAS_TEXT_MODEL) || "";
+  const visionModel =
+    (provider === "openai_compatible"
+      ? process.env.ATLAS_VISION_MODEL || process.env.LLM_MODEL
+      : process.env.ATLAS_VISION_MODEL) || "";
   return {
     provider,
     textModelConfigured: Boolean(textModel),
@@ -32,13 +38,22 @@ export function getAiConfigStatus() {
 export async function modelRequest(model, prompt, images) {
   const provider = process.env.LLM_PROVIDER || "ollama";
 
-  if (provider === "openai_compatible" && !images?.length) {
+  if (provider === "openai_compatible") {
     const apiBase = (process.env.LLM_API_BASE || "").replace(/\/+$/, "");
     const apiKey = process.env.LLM_API_KEY || "";
     const targetModel = model || process.env.LLM_MODEL;
     if (!apiBase || !apiKey || !targetModel) {
       throw new Error("External LLM adapter is not fully configured.");
     }
+    const userContent = images?.length
+      ? [
+          { type: "text", text: prompt },
+          ...images.map(img => ({
+            type: "image_url",
+            image_url: { url: `data:image/png;base64,${img}` }
+          }))
+        ]
+      : prompt;
     const res = await fetch(`${apiBase}/chat/completions`, {
       method: "POST",
       headers: {
@@ -48,14 +63,14 @@ export async function modelRequest(model, prompt, images) {
       body: JSON.stringify({
         model: targetModel,
         temperature: 0,
-        max_tokens: 400,
+        max_tokens: 550,
         messages: [
           {
             role: "system",
             content:
               "You are a cautious clinical decision-support assistant. Only use provided context, never invent citations, never prescribe medications or dosages, and always respond strictly in the requested language."
           },
-          { role: "user", content: prompt }
+          { role: "user", content: userContent }
         ]
       }),
       signal: AbortSignal.timeout(45000)
@@ -76,9 +91,9 @@ export async function modelRequest(model, prompt, images) {
       prompt,
       images,
       stream: false,
-      options: { temperature: 0, num_predict: 360 }
+      options: { temperature: 0, num_predict: 200 }
     }),
-    signal: AbortSignal.timeout(90000)
+    signal: AbortSignal.timeout(120000)
   });
   if (!res.ok) throw new Error("Local model unavailable");
   const { response } = await res.json();
@@ -113,9 +128,9 @@ export async function generateGroundedSummary(analysis, language = "en") {
   }
 
   const payload = {
-    patientReported: analysis.positiveFindings,
-    deniedFindings: analysis.negativeFindings,
-    uncertainFindings: analysis.uncertainFindings,
+    patientReported: analysis.positiveFindings.map(f => f.label || f.key),
+    deniedFindings: analysis.negativeFindings.map(f => f.label || f.key),
+    uncertainFindings: analysis.uncertainFindings.map(f => f.label || f.key),
     conflicts: analysis.conflicts,
     reportValues:
       analysis.reportExplanation?.values?.map(v => ({
@@ -125,14 +140,19 @@ export async function generateGroundedSummary(analysis, language = "en") {
       })) || [],
     doctorObservations: analysis.doctorObservations || [],
     retrievedEvidence: analysis.evidence.map(e => ({
-      id: e.id,
       title: e.title,
       category: e.category,
-      matched: e.matched,
-      text: e.text,
-      rationale: e.rationale
+      matched: e.matchedLabels || e.matched,
+      score: e.score,
+      text: (e.text || "").slice(0, 220),
+      differentiatingNotes: e.differentiatingNotes || []
     })),
-    missingInformation: analysis.missingInfo
+    graphDistinctions: (analysis.questionItems || []).slice(0, 3).map(q => ({
+      feature: q.featureKey,
+      question: q.question,
+      reason: q.reason
+    })),
+    missingInformation: (analysis.missingInfo || []).slice(0, 4).map(m => m.label)
   };
 
   const languageRule =
@@ -235,10 +255,12 @@ export async function extractImage(buffer, mode = "ocr", language = "en") {
     }
 
     if (mode === "vision") {
-      if (!process.env.ATLAS_VISION_MODEL) {
+      const visionStatus = getAiConfigStatus();
+      const targetVisionModel = visionStatus.visionModelName;
+      if (!targetVisionModel) {
         throw Object.assign(
           new Error(
-            "Configure ATLAS_VISION_MODEL and start Ollama before using AI image interpretation. OCR remains available for text reports."
+            "Configure ATLAS_VISION_MODEL and start Ollama (or external vision adapter) before using AI image interpretation. OCR remains available for text reports."
           ),
           { status: 400 }
         );
@@ -248,14 +270,21 @@ export async function extractImage(buffer, mode = "ocr", language = "en") {
           ? "Respond strictly in Telugu (తెలుగు) script only."
           : "Respond strictly in English only.";
       const text = await modelRequest(
-        process.env.ATLAS_VISION_MODEL,
+        targetVisionModel,
         `${visionLangRule} Describe only visible observations in this medical or teaching image. Clearly state uncertainty. Do not diagnose, recommend treatment, or pretend OCR/vision replaces a radiologist or physician.`,
         [image.toString("base64")]
       );
       return {
         text,
-        method: lang === "te" ? "స్థానిక విజన్ మోడల్" : "Local vision model",
-        modelUsed: process.env.ATLAS_VISION_MODEL,
+        method:
+          visionStatus.provider === "openai_compatible"
+            ? lang === "te"
+              ? "క్లౌడ్ విజన్ మోడల్"
+              : "Cloud vision model"
+            : lang === "te"
+            ? "స్థానిక విజన్ మోడల్"
+            : "Local vision model",
+        modelUsed: targetVisionModel,
         disclaimer:
           lang === "te"
             ? "AI ఆధారిత చిత్ర వివరణ — ఇది రేడియాలజీ లేదా వైద్య నిర్ధారణ కాదు. వైద్యునితో సమీక్షించండి."

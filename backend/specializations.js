@@ -268,6 +268,22 @@ export const SYMPTOM_SPECIALIZATION_MAP = {
   weight_loss: ["Internal Medicine Specialist", "Oncologist"]
 };
 
+const CATEGORY_SPECIALIZATION_MAP = {
+  cat_cardio: ["Cardiologist", "Internal Medicine Specialist"],
+  cat_resp: ["Pulmonologist", "ENT Specialist", "General Physician"],
+  cat_neuro: ["Neurologist", "General Physician"],
+  cat_gi: ["Gastroenterologist", "General Physician"],
+  cat_endo: ["Endocrinologist", "Internal Medicine Specialist"],
+  cat_renal: ["Nephrologist", "Urologist"],
+  cat_mental: ["Psychiatrist", "Psychologist"],
+  cat_musculo: ["Orthopedic Surgeon", "Rheumatologist"],
+  cat_oncology: ["Oncologist", "Surgical Oncologist"],
+  cat_allergy: ["Allergist / Immunologist", "Dermatologist"],
+  cat_infectious: ["Infectious Disease Specialist", "General Physician"],
+  cat_sensory_skin: ["Ophthalmologist", "Dermatologist"],
+  cat_general: ["General Physician", "Internal Medicine Specialist"]
+};
+
 export function recommendSpecializationsForAnalysis(analysisResult = {}) {
   const scores = new Map();
   const basisReasons = [];
@@ -281,7 +297,7 @@ export function recommendSpecializationsForAnalysis(analysisResult = {}) {
 
   const evidence = Array.isArray(analysisResult.evidence) ? analysisResult.evidence : [];
   evidence.forEach((ev, idx) => {
-    const mapped = DISEASE_SPECIALIZATION_MAP[ev.id] || [];
+    const mapped = DISEASE_SPECIALIZATION_MAP[ev.id] || CATEGORY_SPECIALIZATION_MAP[ev.l1Id] || [];
     const rankMultiplier = idx === 0 ? 3 : idx === 1 ? 1.8 : 1.1;
     const baseScore = Math.max(1, Number(ev.score || 1));
     mapped.forEach((spec, pos) => {

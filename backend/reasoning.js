@@ -7,25 +7,37 @@ import {
   graphAssociations,
   graphDifferentiators
 } from "./knowledge.js";
+import {
+  DATASET_FEATURES,
+  DATASET_LABELS,
+  DATASET_L1_MAP,
+  DATASET_L2_MAP,
+  TRAINED_MODEL_META,
+  scoreTrainedDiseases
+} from "./trainedModel.js";
 import { parseMedicalReport, detectLanguage } from "./reportParser.js";
 import { getDisclaimer, getEngineName, getStatusLabel, normalizeLang } from "./i18n.js";
 import { SYMPTOM_PACKS, getDiseaseTitle, getSymptomLabel, getUiPack } from "./locales.js";
 import { recommendSpecializationsForAnalysis } from "./specializations.js";
 
-const l1Map = Object.fromEntries(l1Categories.map(c => [c.id, c]));
-const l2Map = Object.fromEntries(l2Subcategories.map(s => [s.id, s]));
+const l1Map = { ...DATASET_L1_MAP, ...Object.fromEntries(l1Categories.map(c => [c.id, c])) };
+const l2Map = { ...DATASET_L2_MAP, ...Object.fromEntries(l2Subcategories.map(s => [s.id, s])) };
+const curatedCardMap = new Map(cards.map(c => [c.id, c]));
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function getAllFeatureTerms(key) {
-  const set = new Set(features[key] || []);
+  const set = new Set([...(features[key] || []), ...(DATASET_FEATURES[key] || [])]);
   for (const pack of Object.values(SYMPTOM_PACKS)) {
     if (pack[key]) set.add(pack[key]);
   }
   return [...set].map(s => s.trim()).filter(Boolean);
 }
+
+const ALL_FEATURE_KEYS = [...new Set([...Object.keys(features), ...Object.keys(DATASET_FEATURES)])];
+const FEATURE_PATTERNS = ALL_FEATURE_KEYS.map(key => [key, buildTermPattern(getAllFeatureTerms(key))]);
 
 function buildTermPattern(terms) {
   const asciiTerms = [];
@@ -67,7 +79,9 @@ function assertion(prefix, suffix) {
 }
 
 function featLabel(key, lang) {
-  return getSymptomLabel(key, lang);
+  const lbl = getSymptomLabel(key, lang);
+  if (lbl === key && DATASET_LABELS[key]) return DATASET_LABELS[key];
+  return lbl;
 }
 
 function cardTitle(card, lang) {
@@ -155,7 +169,7 @@ function contextualFollowUp(matchedCardIds, positive, known, lang) {
  */
 export function analyze(sources, options = {}) {
   const lang = normalizeLang(options.language);
-  const activeLabels = Object.fromEntries(Object.keys(labels).map(k => [k, featLabel(k, lang)]));
+  const activeLabels = Object.fromEntries(ALL_FEATURE_KEYS.map(k => [k, featLabel(k, lang)]));
   const pack = getUiPack(lang);
   const observations = [];
   const reportTextChunks = [];
@@ -169,8 +183,8 @@ export function analyze(sources, options = {}) {
     }
 
     for (const clause of text.split(/[.;!?\n।؟]+/).map(s => s.trim()).filter(Boolean)) {
-      for (const key of Object.keys(features)) {
-        const pattern = buildTermPattern(getAllFeatureTerms(key));
+      for (const [key, pattern] of FEATURE_PATTERNS) {
+        pattern.lastIndex = 0;
         for (const match of clause.matchAll(pattern)) {
           const status = assertion(clause.slice(0, match.index), clause.slice(match.index + match[0].length));
           observations.push({
@@ -229,8 +243,8 @@ export function analyze(sources, options = {}) {
     deniedSources: [...new Set(observations.filter(o => o.key === key && o.status === "denied").map(o => o.source))]
   }));
 
-  // 4-Level Knowledge Graph scoring & RAG retrieval
-  const evidence = cards
+  // 4-Level Knowledge Graph scoring & RAG retrieval (curated cards + 773-disease trained model)
+  const curatedScored = cards
     .map(card => {
       const allManifestations = [...new Set([...card.edges, ...(card.optionalEdges || [])])];
       const matched = card.edges.filter(k => positive.has(k));
@@ -281,6 +295,9 @@ export function analyze(sources, options = {}) {
         }
       }
 
+      // Curated MedRAG+ cards carry verified WHO/CDC/NIH/MedlinePlus references & clinical differentiators
+      score += matched.length >= 2 ? 0.9 : 0.45;
+
       const l1 = l1Map[card.l1Id];
       const l2 = l2Map[card.l2Id];
       const l1Label = lang === "te" ? l1?.label_te || card.category : l1?.label || card.category;
@@ -313,6 +330,8 @@ export function analyze(sources, options = {}) {
 
       return {
         id: card.id,
+        l1Id: card.l1Id,
+        l2Id: card.l2Id,
         title: localizedTitle,
         category: l1Label,
         l1Category: l1Label,
@@ -332,7 +351,77 @@ export function analyze(sources, options = {}) {
         rationale: rationaleParts.join(" ")
       };
     })
-    .filter(c => c.matched.length > 0)
+    .filter(c => c.matched.length > 0);
+
+  // Merge scores from the 773-disease statistical model trained on 246,945 cases
+  const mergedMap = new Map(curatedScored.map(c => [c.id, c]));
+  const trainedCandidates = scoreTrainedDiseases(positive, denied, 6);
+  for (const tc of trainedCandidates) {
+    const existing = mergedMap.get(tc.id);
+    if (existing) {
+      // Combine curated graph score with trained dataset likelihood when both agree
+      const mergedMatched = [...new Set([...existing.matched, ...tc.matched])];
+      existing.score = Number((existing.score + 0.35 * tc.score).toFixed(3));
+      existing.matched = mergedMatched;
+      existing.matchedAll = [...new Set([...existing.matchedAll, ...tc.matched])];
+      existing.matchedLabels = existing.matchedAll.map(k => featLabel(k, lang));
+      existing.datasetCaseCount = tc.caseCount;
+      continue;
+    }
+
+    const l1 = l1Map[tc.l1Id];
+    const l2 = l2Map[tc.l2Id];
+    const l1Label = lang === "te" ? l1?.label_te || tc.category : l1?.label || tc.category;
+    const l2Label = lang === "te" ? l2?.label_te || tc.category : l2?.label || tc.category;
+    const matchedNames = tc.matched.map(k => featLabel(k, lang)).join(", ");
+    const deniedCardFeatures = tc.edges.filter(k => denied.has(k));
+    const missingFeatures = tc.edges.filter(k => !known.has(k));
+    const topSymptomsText = tc.topSymptomNames.join(", ");
+    const searchUrl = `https://medlineplus.gov/`;
+
+    const localizedDsTitle = lang === "te" ? `${tc.title} (${l1Label})` : tc.title;
+
+    mergedMap.set(tc.id, {
+      id: tc.id,
+      l1Id: tc.l1Id,
+      l2Id: tc.l2Id,
+      title: localizedDsTitle,
+      category: l1Label,
+      l1Category: l1Label,
+      l2Subcategory: l2Label,
+      url: searchUrl,
+      sourceName: "MedRAG+ Trained Clinical Dataset",
+      references: [
+        {
+          organization: "MedRAG+ Dataset",
+          organizationFullName: `MedRAG+ Trained Dataset (${TRAINED_MODEL_META?.totalRows?.toLocaleString() || "246,945"} cases)`,
+          title: tc.title,
+          url: searchUrl,
+          description: `Commonly associated symptoms in dataset (${tc.caseCount} training cases): ${topSymptomsText}.`,
+          verificationStatus: "dataset"
+        }
+      ],
+      text:
+        lang === "te"
+          ? `శిక్షణ పొందిన డేటాసెట్ (${tc.caseCount} కేసులు) ప్రకారం ${tc.title} లో తరచుగా కనిపించే లక్షణాలు: ${topSymptomsText}. ఇది విద్యాపరమైన సమాచారం మాత్రమే.`
+          : `Based on ${tc.caseCount} clinical cases in the trained dataset, ${tc.title} frequently presents with ${topSymptomsText}. This educational pattern match is not a confirmed diagnosis.`,
+      edges: tc.edges,
+      matched: tc.matched,
+      matchedAll: tc.matched,
+      matchedLabels: tc.matched.map(k => featLabel(k, lang)),
+      deniedFeatures: deniedCardFeatures,
+      missingFeatures,
+      score: Number(tc.score.toFixed(3)),
+      differentiatingNotes: [],
+      datasetCaseCount: tc.caseCount,
+      rationale:
+        lang === "te"
+          ? `శిక్షణ పొందిన డేటాసెట్ లక్షణ(ాలు) సరిపోలాయి: ${matchedNames}. వర్గీకరణ: ${l1Label} → ${l2Label} → ${tc.title}.`
+          : `Matched ${tc.matched.length} trained dataset symptom(s): ${matchedNames}. Taxonomy path: ${l1Label} → ${l2Label} → ${tc.title}.`
+    });
+  }
+
+  const evidence = [...mergedMap.values()]
     .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
     .slice(0, 3);
 
@@ -393,7 +482,7 @@ export function analyze(sources, options = {}) {
   };
 
   for (const card of evidence) {
-    const fullCard = cards.find(c => c.id === card.id);
+    const fullCard = curatedCardMap.get(card.id) || card;
     const l1 = l1Map[fullCard?.l1Id];
     const l2 = l2Map[fullCard?.l2Id];
     if (l1) addNode({ id: l1.id, level: "L1", label: lang === "te" ? l1.label_te : l1.label, status: "category" });
@@ -475,7 +564,20 @@ export function analyze(sources, options = {}) {
     disclaimer: getDisclaimer(lang),
     engine: getEngineName(lang, false),
     labels: activeLabels,
-    uiPackName: pack.brand
+    uiPackName: pack.brand,
+    replayTrace: {
+      extractedObservations: observations.map(o => ({
+        key: o.key,
+        source: o.source,
+        status: o.status
+      })),
+      retrievedIds: evidence.map(e => e.id),
+      graphDistinctions: questionItems.map(q => ({
+        featureKey: q.featureKey,
+        reason: q.reason
+      })),
+      missingFeatures: missingInfo.map(m => m.key)
+    }
   };
   baseResult.recommendedSpecialty = recommendSpecializationsForAnalysis(baseResult);
   return baseResult;

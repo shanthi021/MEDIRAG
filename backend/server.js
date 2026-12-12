@@ -1,6 +1,7 @@
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { openStore } from "./database.js";
 import { analyze } from "./reasoning.js";
@@ -1105,6 +1106,10 @@ export function createApp(dbPath = process.env.ATLAS_DB || path.join(root, "data
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  const envFile = path.resolve(root, "../.env");
+  if (existsSync(envFile) && typeof process.loadEnvFile === "function") {
+    process.loadEnvFile(envFile);
+  }
   const { server } = createApp();
   server.listen(Number(process.env.PORT || 4173), "127.0.0.1", () => {
     console.log("MedRAG+ listening at http://127.0.0.1:" + server.address().port);
